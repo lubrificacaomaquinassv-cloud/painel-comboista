@@ -1,4 +1,4 @@
-const CACHE = 'painel-comboista-v12';
+const CACHE = 'painel-comboista-v13';
 
 self.addEventListener('install', e => {
   e.waitUntil(self.skipWaiting());
