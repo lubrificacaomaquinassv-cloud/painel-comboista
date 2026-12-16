@@ -70,6 +70,7 @@
     .filters{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;align-items:center}
     .date-select{padding:6px 12px;font-family:'Barlow',sans-serif;font-size:12px;border:1px solid var(--border);background:var(--bg3);color:var(--text);border-radius:6px;min-width:160px}
     .filter-hint{font-size:11px;color:var(--text3);margin-left:4px}
+    .hidden{display:none!important}
     .fb{padding:6px 14px;font-family:'Barlow Condensed',sans-serif;font-size:11px;font-weight:700;letter-spacing:1px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);border-radius:6px;cursor:pointer;text-transform:uppercase}
     .fb.active{background:var(--green);color:#fff;border-color:var(--green)}
     .loading,.empty{text-align:center;padding:24px;color:var(--text2);font-family:'Barlow Condensed',sans-serif;letter-spacing:1px}
@@ -139,7 +140,7 @@
 
   <!-- LUBRIFICAÇÃO -->
   <section class="section">
-    <div class="stitle">Lubrificação — status de troca <span style="font-size:11px;color:var(--muted);font-weight:400">· H. atual = apontamento_campo</span></div>
+    <div class="stitle">Lubrificação — troca de óleo</div>
     <div class="lub-kpis">
       <div class="lk"><div class="n" id="lk-venc" style="color:#e74c3c">0</div><div class="l">Vencido</div></div>
       <div class="lk"><div class="n" id="lk-troca" style="color:var(--orange)">0</div><div class="l">Troca</div></div>
@@ -147,19 +148,19 @@
       <div class="lk"><div class="n" id="lk-pt" style="color:#7ab0d4">0</div><div class="l">Próx. troca</div></div>
       <div class="lk"><div class="n" id="lk-ok" style="color:var(--gl)">0</div><div class="l">OK</div></div>
     </div>
-    <div class="filters" id="lub-filters">
-      <button class="fb active" data-f="todos">Todos</button>
-      <button class="fb" data-f="VENCIDO">Vencido</button>
-      <button class="fb" data-f="TROCA">Troca</button>
-      <button class="fb" data-f="PROXIMO">Próximo</button>
-      <button class="fb" data-f="PROXIMA TROCA">Próx. troca</button>
-      <button class="fb" data-f="OK">OK</button>
+    <div class="filters" id="lub-abas">
+      <button type="button" class="fb active" data-aba="mes">Troca mês atual</button>
+      <button type="button" class="fb" data-aba="ultimas">Últimas trocas</button>
+      <select id="lub-frota-select" class="date-select hidden" aria-label="Selecionar frota">
+        <option value="">Todas as frotas</option>
+      </select>
+      <span class="filter-hint" id="lub-aba-hint">Preventivas do mês</span>
     </div>
     <div class="card" id="tbl-lub"><div class="loading">CARREGANDO...</div></div>
   </section>
 </main>
 
-<footer>Painel Comboista v1.8.0 · Lub via vw_painel_lub_comboista (SQL 008) · Atualiza a cada 30s</footer>
+<footer>Painel Comboista v1.9.0 · Troca do mês e últimas trocas por frota · Atualiza a cada 30s</footer>
 
 <script src="config.js"></script>
 <script>
@@ -168,8 +169,10 @@ const SB_KEY = window.SB_KEY;
 const CAP = window.CAP_COMBOIO || 5000;
 const REFRESH = window.REFRESH_MS || 30000;
 
-let _lubAll = [];
-let _lubFiltro = 'todos';
+let _trocasTodas = [];
+let _ultimasPorFrota = [];
+let _lubAba = 'mes';
+let _frotaLub = '';
 let _abastAll = [];
 let _abastFiltro = 'ultimos10';
 let _timer = null;
@@ -296,147 +299,152 @@ function stClass(s) {
   }[s] || 'st-ok';
 }
 
-/** Próxima troca válida (espelha lub_proxima_troca_valida no Postgres). */
-function proximaTrocaValida(hProx, hNaTroca, hServico, intervalo) {
-  const iv = Number(intervalo) || 300;
-  const prox = Number(hProx);
-  const na = Number(hNaTroca) || 0;
-  const srv = Number(hServico) || 0;
-  if (prox > 10 && (!na || prox > na) && (!srv || prox > srv)) return prox;
-  if (na) return na + iv;
-  if (srv) return srv + iv;
-  return 0;
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
 }
 
-async function fetchLubPanel() {
-  try {
-    const rows = await sbFetch(
-      'vw_painel_lub_comboista',
-      'select=frota,data_ultima_troca,h_na_troca,h_proxima_troca,h_atual,data_apontamento,horas_restantes&order=horas_restantes.asc'
-    );
-    if (rows && rows.length) {
-      return rows.map(r => {
-        const rest = Number(r.horas_restantes);
-        return {
-          vehicle: r.frota,
-          ultima_troca: r.data_ultima_troca,
-          h_na_troca: r.h_na_troca,
-          h_proxima_troca: r.h_proxima_troca,
-          h_atual: r.h_atual,
-          data_apontamento: r.data_apontamento,
-          horas_restantes: rest,
-          status_troca: lubStatus(rest),
-        };
-      });
-    }
-  } catch (e) {
-    console.warn('vw_painel_lub_comboista indisponível, usando fallback v3', e);
-  }
+function mesKey(iso) {
+  const k = dayKey(iso);
+  return k ? k.slice(0, 7) : '';
+}
 
-  const [v3, ult, equip, apont] = await Promise.all([
-    sbFetch('lubrificacao_v3', 'select=vehicle,hourmeter_atual,hourmeter_prox,data_servico,tipo_servico&order=data_servico.desc&limit=5000'),
-    sbFetch('ultima_troca_lubri', 'select=frota,horimetro_ultima_troca,data_ultima_troca'),
-    sbFetch('dim_equipamento_lubri', 'select=frota,intervalo_horas,ativo&ativo=eq.true'),
-    sbFetch('apontamento_campo', 'select=frota,h_final,data&order=data.desc&limit=5000'),
+function mesAtualKey() {
+  return dayKey(new Date()).slice(0, 7);
+}
+
+function mesAtualLabel() {
+  const txt = new Date().toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' });
+  return txt.charAt(0).toUpperCase() + txt.slice(1);
+}
+
+function buildFrotaSelect() {
+  const sel = document.getElementById('lub-frota-select');
+  const frotas = [...new Set(_trocasTodas.map(r => r.vehicle))]
+    .sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }));
+  sel.innerHTML = '<option value="">Todas as frotas</option>' +
+    frotas.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
+  if (_frotaLub && frotas.includes(_frotaLub)) sel.value = _frotaLub;
+  else _frotaLub = '';
+}
+
+/** Preventiva: data, horímetro da troca e próxima troca vêm do mesmo lançamento. */
+async function carregarTrocas() {
+  const [preventivas, turnos] = await Promise.all([
+    sbFetch(
+      'lubrificacao_v3',
+      'select=vehicle,data_servico,hourmeter_atual,hourmeter_prox&tipo_servico=eq.preventiva&order=data_servico.desc&limit=1000'
+    ),
+    sbFetch(
+      'campo_turno',
+      'select=id_frota,horimetro_fim_turno,id&horimetro_fim_turno=gt.0&status=neq.CANCELADO&order=data.desc,id.desc&limit=1000'
+    ),
   ]);
-  const ultMap = {}; ult.forEach(u => { ultMap[String(u.frota)] = u; });
-  const eqMap = {}; equip.forEach(e => { eqMap[String(e.frota)] = e; });
 
-  const latestServ = {};
-  const latestPrev = {};
-  v3.forEach(r => {
+  const atual = {};
+  turnos.forEach(r => {
+    const f = String(r.id_frota || '').trim();
+    if (!f || atual[f] != null) return;
+    const h = Number(r.horimetro_fim_turno);
+    if (!h) return;
+    atual[f] = h;
+  });
+
+  const linhas = [];
+  preventivas.forEach(r => {
     const f = String(r.vehicle || '').trim();
-    if (!f) return;
-    const tipo = String(r.tipo_servico || '').toLowerCase();
-    if (!latestServ[f]) {
-      latestServ[f] = {
-        h_atual: Number(r.hourmeter_atual) || 0,
-        h_prox: Number(r.hourmeter_prox) || 0,
-        data: r.data_servico,
-        tipo,
-      };
-    }
-    if (tipo === 'preventiva' && !latestPrev[f]) {
-      latestPrev[f] = {
-        h_troca: Number(r.hourmeter_atual) || 0,
-        h_prox: Number(r.hourmeter_prox) || 0,
-        data: r.data_servico,
-      };
-    }
-  });
-
-  const apontMap = {};
-  apont.forEach(r => {
-    const f = String(r.frota || '').trim();
-    if (!f || apontMap[f]) return;
-    const hf = Number(r.h_final);
-    if (!hf) return;
-    apontMap[f] = { h_atual: hf, data: r.data };
-  });
-
-  const frotas = new Set([
-    ...Object.keys(latestServ),
-    ...Object.keys(latestPrev),
-    ...Object.keys(ultMap),
-    ...Object.keys(eqMap),
-    ...Object.keys(apontMap),
-  ]);
-  return [...frotas].map(f => {
-    const l = latestServ[f] || {};
-    const prev = latestPrev[f] || {};
-    const a = apontMap[f] || {};
-    const u = ultMap[f] || {};
-    const eq = eqMap[f] || {};
-    const intervalo = Number(eq.intervalo_horas) || 300;
-    const hTroca = Number(prev.h_troca) || Number(u.horimetro_ultima_troca) || 0;
-    const hAtual = Number(a.h_atual) || Number(l.h_atual) || hTroca;
-    const hProx = proximaTrocaValida(prev.h_prox || l.h_prox, hTroca, l.h_atual, intervalo);
-    const rest = hProx ? hProx - hAtual : 0;
-    return {
+    const hTroca = Number(r.hourmeter_atual);
+    const hProx = Number(r.hourmeter_prox);
+    if (!f || !(hTroca > 0) || !(hProx > hTroca)) return;
+    const hAtual = atual[f];
+    const rest = hAtual != null ? hProx - hAtual : null;
+    linhas.push({
       vehicle: f,
-      ultima_troca: prev.data || u.data_ultima_troca || null,
+      ultima_troca: r.data_servico,
       h_na_troca: hTroca,
       h_proxima_troca: hProx,
-      h_atual: hAtual,
-      data_apontamento: a.data || null,
+      h_atual: hAtual != null ? hAtual : null,
       horas_restantes: rest,
-      status_troca: lubStatus(rest),
-    };
-  }).sort((a, b) => a.horas_restantes - b.horas_restantes);
+      status_troca: rest == null ? '' : lubStatus(rest),
+    });
+  });
+
+  _trocasTodas = linhas;
+  const seen = new Set();
+  const ultimas = [];
+  linhas.forEach(r => {
+    if (seen.has(r.vehicle)) return;
+    seen.add(r.vehicle);
+    ultimas.push(r);
+  });
+  _ultimasPorFrota = ultimas.sort((a, b) => {
+    const ra = a.horas_restantes == null ? 1e12 : a.horas_restantes;
+    const rb = b.horas_restantes == null ? 1e12 : b.horas_restantes;
+    return ra - rb;
+  });
+  buildFrotaSelect();
+}
+
+function linhasLub() {
+  if (_lubAba === 'mes') {
+    const m = mesAtualKey();
+    return _trocasTodas.filter(r => mesKey(r.ultima_troca) === m);
+  }
+  if (_frotaLub) {
+    return _trocasTodas
+      .filter(r => r.vehicle === _frotaLub)
+      .map((r, i) => ({ ...r, historico: i > 0 }));
+  }
+  return _ultimasPorFrota;
 }
 
 function renderLubTable() {
-  let data = _lubAll;
-  if (_lubFiltro !== 'todos') data = data.filter(d => d.status_troca === _lubFiltro);
-
   const counts = { VENCIDO: 0, TROCA: 0, PROXIMO: 0, 'PROXIMA TROCA': 0, OK: 0 };
-  _lubAll.forEach(d => { if (counts[d.status_troca] != null) counts[d.status_troca]++; });
-
+  _ultimasPorFrota.forEach(d => { if (counts[d.status_troca] != null) counts[d.status_troca]++; });
   document.getElementById('lk-venc').textContent = counts.VENCIDO;
   document.getElementById('lk-troca').textContent = counts.TROCA;
   document.getElementById('lk-prox').textContent = counts.PROXIMO;
   document.getElementById('lk-pt').textContent = counts['PROXIMA TROCA'];
   document.getElementById('lk-ok').textContent = counts.OK;
 
+  const data = linhasLub();
+  const hint = document.getElementById('lub-aba-hint');
+  if (_lubAba === 'mes') {
+    hint.textContent = 'Preventivas de ' + mesAtualLabel();
+  } else if (_frotaLub) {
+    hint.textContent = 'Histórico da frota ' + _frotaLub;
+  } else {
+    hint.textContent = 'Última preventiva de cada frota';
+  }
+
   const hc = h => Number(h) < 0 ? 'var(--red)' : Number(h) <= 100 ? 'var(--yellow)' : 'var(--gl)';
   const el = document.getElementById('tbl-lub');
   if (!data.length) {
-    el.innerHTML = '<div class="empty">Nenhum equipamento neste filtro</div>';
+    const msg = _lubAba === 'mes'
+      ? 'Nenhuma troca preventiva em ' + mesAtualLabel()
+      : (_frotaLub ? 'Nenhuma troca preventiva da frota ' + _frotaLub : 'Nenhuma troca preventiva lançada');
+    el.innerHTML = `<div class="empty">${esc(msg)}</div>`;
     return;
   }
   el.innerHTML = `<table>
     <thead><tr>
-      <th>Frota</th><th>Última troca</th><th>H. troca</th><th>Próxima (h)</th><th>H. atual</th><th>Apont. dia</th><th>Restantes</th><th>Status</th>
+      <th>Data da troca</th><th>Frota</th><th>Horímetro da troca</th><th>Horímetro da próxima troca</th><th>Horas restantes</th><th>Situação</th>
     </tr></thead>
     <tbody>${data.map(d => `<tr>
-      <td><b>${d.vehicle}</b></td>
       <td>${d.ultima_troca ? fmtDt(d.ultima_troca) : '—'}</td>
-      <td>${fmt(d.h_na_troca, 0)}h</td>
-      <td>${fmt(d.h_proxima_troca, 0)}h</td>
-      <td title="${d.fonte_h_atual || ''}">${fmt(d.h_atual, 0)}h</td>
-      <td>${d.data_apontamento ? fmtDt(d.data_apontamento) : '—'}</td>
-      <td style="color:${hc(d.horas_restantes)}"><b>${fmt(d.horas_restantes, 0)}h</b></td>
-      <td><span class="st ${stClass(d.status_troca)}">${d.status_troca}</span></td>
+      <td><b>${esc(d.vehicle)}</b></td>
+      <td>${fmt(d.h_na_troca, 0)} h</td>
+      <td>${fmt(d.h_proxima_troca, 0)} h</td>
+      <td style="color:${d.historico || d.horas_restantes == null ? 'var(--text3)' : hc(d.horas_restantes)}" title="${d.historico ? 'Troca anterior' : (d.h_atual != null ? 'Horímetro atual ' + fmt(d.h_atual, 1) + ' h' : 'Sem apontamento de campo')}">
+        <b>${d.historico || d.horas_restantes == null ? '—' : fmt(d.horas_restantes, 0) + ' h'}</b>
+      </td>
+      <td>${d.historico
+        ? '<span class="st" style="background:#1a2218;color:var(--text3)">Anterior</span>'
+        : (d.status_troca
+          ? `<span class="st ${stClass(d.status_troca)}">${esc(d.status_troca)}</span>`
+          : '<span class="st" style="background:#1a2218;color:var(--text3)">Sem apontamento</span>')}
+      </td>
     </tr>`).join('')}</tbody></table>`;
 }
 
@@ -502,7 +510,7 @@ async function refresh() {
     buildAbastDateSelect();
     renderAbastTable();
 
-    _lubAll = await fetchLubPanel();
+    await carregarTrocas();
     renderLubTable();
 
     dot.classList.remove('err');
@@ -519,11 +527,17 @@ async function refresh() {
   }
 }
 
-document.getElementById('lub-filters').addEventListener('click', e => {
+document.getElementById('lub-abas').addEventListener('click', e => {
   const btn = e.target.closest('.fb');
   if (!btn) return;
-  _lubFiltro = btn.dataset.f;
-  document.querySelectorAll('#lub-filters .fb').forEach(b => b.classList.toggle('active', b === btn));
+  _lubAba = btn.dataset.aba === 'ultimas' ? 'ultimas' : 'mes';
+  document.querySelectorAll('#lub-abas .fb').forEach(b => b.classList.toggle('active', b === btn));
+  document.getElementById('lub-frota-select').classList.toggle('hidden', _lubAba !== 'ultimas');
+  renderLubTable();
+});
+
+document.getElementById('lub-frota-select').addEventListener('change', e => {
+  _frotaLub = e.target.value;
   renderLubTable();
 });
 
@@ -550,7 +564,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('online', refresh);
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('./sw.js?v=12', { updateViaCache: 'none' }).then(reg => {
+  navigator.serviceWorker.register('./sw.js?v=13', { updateViaCache: 'none' }).then(reg => {
     reg.update();
     if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
     reg.addEventListener('updatefound', () => {
